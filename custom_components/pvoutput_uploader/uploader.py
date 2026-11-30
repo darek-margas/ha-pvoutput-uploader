@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -44,6 +45,7 @@ from .const import (
     AGG_ENERGY_TODAY,
     AGG_LAST,
     BATTERY_POWER,
+    BATTERY_STATE,
     CONF_DETECTED_DONOR,
     CONF_DETECTED_INTERVAL,
     CONF_DONOR_MODE,
@@ -111,7 +113,8 @@ REJECTED_VALUE_FIELDS = (
 
 # Status fields in addbatchstatus.jsp's column order. The battery fields b1-b6
 # follow v12; PVOutput takes them in batches although its documentation lists
-# them only for addstatus.jsp.
+# them only for addstatus.jsp, and only from a line with a b6 value: without
+# one it answers "added" and drops all battery values (tested Dec 2026).
 BATCH_KEYS = (
     *(f"v{n}" for n in range(1, 13)),
     *(f"b{n}" for n in range(1, 7)),
@@ -503,8 +506,8 @@ class Uploader:
 
         Enough for every current status due before PVOutput's hourly limit
         resets, plus one, on top of the reserve for other uploaders. Each upload
-        interval needs one request (its current statuses go as one batch,
-        battery values included). Before the reset time is known, a full hour
+        interval needs one request (its new status, in a batch or, with battery
+        values but no b6, on its own). Before the reset time is known, a full hour
         is assumed.
         """
         now = time.time()
@@ -675,6 +678,14 @@ class Uploader:
                     await self._mark_slot(slot, DONE)
             if not entries:
                 continue
+            # A status with battery values but no b6 goes on its own; the rest
+            # wait for the next request.
+            if self._needs_single(entries[0][1]):
+                entries, single = entries[:1], True
+            else:
+                entries = list(
+                    itertools.takewhile(lambda e: not self._needs_single(e[1]), entries)
+                )
 
             try:
                 confirmed = await self._send(entries, single)
@@ -773,6 +784,11 @@ class Uploader:
             if m.entity_id and not FIELDS_BY_KEY[m.field].battery
         }
         return rest if sensors & rest.keys() else {}
+
+    @staticmethod
+    def _needs_single(values: dict[str, str]) -> bool:
+        """Return whether a status must go to addstatus.jsp to keep its battery values."""
+        return BATTERY_POWER in values and not values.get(BATTERY_STATE)
 
     @property
     def sends_battery(self) -> bool:

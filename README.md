@@ -197,6 +197,10 @@ Each action saves as soon as it is submitted.
 battery fields remain, and without b1 set to Send the other battery fields are not sent
 (their field sensors say why).
 
+**Add b6 to send battery history in batches.** PVOutput keeps batched battery values only
+when the status has a b6 value, so without b6 each battery status is sent on its own
+(see [Reupload history](#reupload-history)). A fixed b6 is enough.
+
 **A b6 state when the battery does not report one.** Battery monitors such as a Victron
 SmartShunt have no device state, but b6 can be worked out from what they do report:
 battery power, an alarm flag and the alarm reason. A template sensor, mapped to b6 with
@@ -416,9 +420,12 @@ and battery fields need b1 (set to Send, or ticked too). In the action: `passive
 Battery fields (`b1`–`b6`) go in the same batches as the other fields, up to 100
 statuses per request for donors, so three weeks of 5 minute statuses (6,048) take about
 61 requests, and a few days of history go out in a moment. PVOutput's documentation
-lists battery fields only for single statuses, but its batch service takes them as six
-more columns after `v12` and stores them (tested: the battery values appear in
-PVOutput).
+lists battery fields only for single statuses. Its batch service takes them as six more
+columns after `v12`, but stores them only from a status that has a **b6** value; without
+one it answers "added" and drops every battery value. A status with battery values and
+no b6 is therefore sent on its own, one request each. That is fine for live statuses but
+slow for a backlog (300 an hour for donors), so give b6 a fixed value (**3 Enabled**
+will do) or a sensor to keep battery history in batches.
 
 For scripts and automations, `without_battery: true` on the `pvoutput_uploader.reupload`
 action sends everything waiting up to that moment without battery values. It is no

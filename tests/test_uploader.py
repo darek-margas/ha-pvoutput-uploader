@@ -121,6 +121,10 @@ def line(time: str, day: str = "20261010", **values: str) -> str:
     return ",".join([day, time, *cols])
 
 
+# A fixed battery state: PVOutput keeps batched battery values only with b6.
+B6 = {"field": "b6", "entity_id": None, "constant": 3, "active": True}
+
+
 def field(key: str, entity: str | None = "sensor.x", **extra: Any) -> dict[str, Any]:
     return {"field": key, "entity_id": entity, "active": True} | extra
 
@@ -280,13 +284,14 @@ async def test_battery_fields_are_batched(
             field("b1"),
             field("b2", aggregate=AGG_LAST),
             field("b3", entity=None, constant=5544),
+            field("b6", entity=None, constant=3),
         ],
         donor=True,
     )
     await add(
         up,
         Sample(local_ts(10, 10, 10, 5), {"v5": 20.0, "b1": -250.4, "b2": 81.25}),
-        # Only the constant would be sent: no status.
+        # Only the constants would be sent: no status.
         Sample(local_ts(10, 10, 10, 10), {}),
         Sample(local_ts(10, 10, 10, 15), {"b1": 100.0}),
         last_built=local_ts(10, 10, 10, 15),
@@ -295,10 +300,41 @@ async def test_battery_fields_are_batched(
     assert up.client.singles == []
     # Battery values go in batches, after v12. 10:15 is current and goes first.
     assert up.client.batches == [
-        [line("10:15", b1="100", b3="5544")],
-        [line("10:05", v5="20", b1="-250", b2="81.2", b3="5544")],
+        [line("10:15", b1="100", b3="5544", b6="3")],
+        [line("10:05", v5="20", b1="-250", b2="81.2", b3="5544", b6="3")],
     ]
-    assert up.client.batches[1][0] == "20261010,10:05,,,,,20,,,,,,,,-250,81.2,5544"
+    assert (
+        up.client.batches[1][0] == "20261010,10:05,,,,,20,,,,,,,,-250,81.2,5544,,,3"
+    )
+    assert set((await states(up, 0, 2**40)).values()) == {DONE}
+
+
+async def test_battery_without_b6_goes_single(
+    hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
+) -> None:
+    # PVOutput drops battery values from a batch line without b6.
+    up = await make(
+        hass,
+        tmp_path,
+        [field("v5"), field("b1"), field("b2", aggregate=AGG_LAST)],
+        donor=True,
+    )
+    await add(
+        up,
+        Sample(local_ts(10, 10, 10, 5), {"v5": 20.0}),
+        Sample(local_ts(10, 10, 10, 10), {"v5": 21.0, "b1": -250.0, "b2": 81.0}),
+        Sample(local_ts(10, 10, 10, 15), {"v5": 22.0}),
+        last_built=local_ts(10, 10, 10, 15),
+    )
+    await up._async_upload_statuses()
+    assert up.client.singles == [
+        {"d": "20261010", "t": "10:10", "v5": "21", "b1": "-250", "b2": "81"}
+    ]
+    # The statuses without battery values still go in batches.
+    assert sorted(sent for batch in up.client.batches for sent in batch) == [
+        line("10:05", v5="20"),
+        line("10:15", v5="22"),
+    ]
     assert set((await states(up, 0, 2**40)).values()) == {DONE}
 
 
@@ -772,7 +808,7 @@ async def test_no_retry_when_only_fixed_values_would_be_left(
 async def test_requests_are_spaced(
     hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
 ) -> None:
-    up = await make(hass, tmp_path, [field("v5"), field("b1")], donor=True)
+    up = await make(hass, tmp_path, [field("v5"), field("b1"), B6], donor=True)
     times = [local_ts(10, 10, 10, m) for m in (5, 10, 15)]
     await add(up, *(Sample(t, {"v5": 20.0, "b1": 100.0}) for t in times), last_built=times[-1])
     up.request_spacing = 5
@@ -823,7 +859,7 @@ async def test_fixed_battery_state_is_sent(
 async def test_backlog_without_battery(
     hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
 ) -> None:
-    up = await make(hass, tmp_path, [field("v5"), field("b1")], donor=True)
+    up = await make(hass, tmp_path, [field("v5"), field("b1"), B6], donor=True)
     # History from an hour ago; nothing current is waiting.
     times = [local_ts(10, 10, 9, m) for m in (5, 10, 15)]
     await add(
@@ -847,21 +883,21 @@ async def test_backlog_without_battery(
     await add(up, Sample(ts, {"v5": 22.0, "b1": -400.0}), last_built=ts)
     now.move_to(local_dt(10, 10, 10, 30))
     await up._async_upload_statuses()
-    assert up.client.batches[-1] == [line("10:25", v5="22", b1="-400")]
+    assert up.client.batches[-1] == [line("10:25", v5="22", b1="-400", b6="3")]
     assert up.client.singles == []
 
 
 async def test_reupload_with_battery_clears_the_batch_mode(
     hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
 ) -> None:
-    up = await make(hass, tmp_path, [field("v5"), field("b1")], donor=True)
+    up = await make(hass, tmp_path, [field("v5"), field("b1"), B6], donor=True)
     ts = local_ts(10, 10, 10, 5)
     await add(up, Sample(ts, {"v5": 20.0, "b1": -100.0}, DONE), last_built=ts)
     await up.async_reupload(local_dt(10, 10), date(2026, 10, 10), "statuses", without_battery=True)
     # Changed your mind: a normal reupload sends the battery values again.
     await up.async_reupload(local_dt(10, 10), date(2026, 10, 10), "statuses")
     await up._async_upload_statuses()
-    assert up.client.batches == [[line("10:05", v5="20", b1="-100")]]
+    assert up.client.batches == [[line("10:05", v5="20", b1="-100", b6="3")]]
     assert up.client.singles == []
 
 
@@ -894,7 +930,7 @@ async def test_five_requests_are_kept_in_reserve(
 async def test_current_statuses_go_before_history(
     hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
 ) -> None:
-    up = await make(hass, tmp_path, [field("v5"), field("b1")], donor=True)
+    up = await make(hass, tmp_path, [field("v5"), field("b1"), B6], donor=True)
     old = [local_ts(10, 9, 12, m) for m in (0, 5, 10)]
     current = local_ts(10, 10, 10, 15)
     await add(
@@ -910,7 +946,7 @@ async def test_current_statuses_go_before_history(
     await up._async_upload_statuses()
 
     # Only the current status goes; history waits for the next hour.
-    assert up.client.batches == [[line("10:15", v5="21", b1="-200")]]
+    assert up.client.batches == [[line("10:15", v5="21", b1="-200", b6="3")]]
     st = await states(up, 0, 2**40)
     assert [st[t] for t in old] == [PENDING, PENDING, PENDING]
 
@@ -1122,7 +1158,7 @@ async def test_recorder_failure_sends_only_what_was_read(
 async def test_statuses_sent_without_battery_are_flagged(
     hass: HomeAssistant, tmp_path: Path, now: FrozenDateTimeFactory
 ) -> None:
-    up = await make(hass, tmp_path, [field("v5"), field("b1")], donor=True)
+    up = await make(hass, tmp_path, [field("v5"), field("b1"), B6], donor=True)
     times = [local_ts(10, 10, 9, m) for m in (5, 10)]
     await add(
         up,
@@ -1137,8 +1173,8 @@ async def test_statuses_sent_without_battery_are_flagged(
     await up.async_reupload(local_dt(10, 10), date(2026, 10, 10), "statuses")
     await up._async_upload_statuses()
     assert up.client.batches[-1] == [
-        line("09:05", v5="20", b1="-100"),
-        line("09:10", v5="20", b1="-100"),
+        line("09:05", v5="20", b1="-100", b6="3"),
+        line("09:10", v5="20", b1="-100", b6="3"),
     ]
     assert (await up._run(up.store.summary))["without_battery"] == 0
 

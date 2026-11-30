@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11b1
+
+- **Fix: battery values were dropped on sites without b6.** PVOutput's batch service stores b1-b6 only from a status that has a b6 (battery state) value. Without one it answers "added" and silently drops every battery value, so a site sending b1 and b2 got its other values stored and no battery data at all, with nothing rejected. Sites with b6 (a sensor or a fixed value) were never affected, which is why the earlier batch test passed. Found from a Tesla Powerwall site (issue #7) and confirmed by hand on a test system: lines with b1-b2, b1-b3, or b1-b2 plus empty b3-b6 columns all lost their battery values; lines with a b6 value kept them.
+- A status with battery values and no b6 now goes to `addstatus.jsp` on its own; statuses without battery values, and every status on a site with b6, still go in batches. One request per battery status is fine for live uploads but slow for a backlog (300 an hour for donors), so **add b6 to keep battery history in batches**; a fixed **3 Enabled** is enough.
+- **Repairing the missing battery data:** the values are in the history log, so **Configure → Reupload history** for the affected period sends them again (statuses go back 90 days for donors). Add b6 first and it goes in batches.
+
 ## 0.1.10
 
 Stable release of 0.1.10b1 and b2: two recording fixes, both found on real sites.
